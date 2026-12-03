@@ -1,9 +1,9 @@
 """Namespaced RBAC bundle intake and request authorisation.
 
 A bundle is a newline separated ``key=value`` document naming one role, its
-namespace, its binding kind and an ordered list of rules.  A rule is written
-``effect:verbs:resources`` where each list is comma separated and ``*`` is a
-wildcard.  Deny wins over allow no matter where the deny appears.
+namespace, its binding kind and a ``;`` separated list of rules.  A rule is
+written ``effect:verbs:resources`` where each list is comma separated and
+``*`` is a wildcard.  Deny wins over allow no matter where the deny appears.
 
 ``authorize`` walks parse, name, scope, digest, verb, resource, rules, state
 and settle in that order.  A failing stage publishes only the markers that
@@ -14,10 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import re
 
 VERSION = "1"
-MAX_RULES = 16
+MAX_RULES = 12
 MAX_LINES = 16
 MAX_NAME = 63
 KINDS = ("Role", "ClusterRole")
@@ -28,9 +27,8 @@ EVENTS = ("bind", "revoke", "expire")
 TERMINAL = ("revoked",)
 _REQUIRED = ("name", "namespace", "kind", "rules")
 _HEX = set("0123456789abcdef")
-_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
+_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-")
 _RES_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-*/")
-_RULE = re.compile(r"^(allow|deny):([a-z*,]{1,64}):([a-z0-9.*,/-]{1,128})$")
 _TRANSITIONS = {
     ("draft", "bind"): "bound",
     ("bound", "revoke"): "revoked",
@@ -54,7 +52,7 @@ def normalize_name(name):
     if not isinstance(name, str):
         raise ValueError(_ERROR)
     value = name.strip()
-    if not 1 <= len(value) <= 253:
+    if not 1 <= len(value) <= MAX_NAME:
         raise ValueError(_ERROR)
     if not set(value) <= _NAME_CHARS:
         raise ValueError(_ERROR)
@@ -65,26 +63,57 @@ def normalize_name(name):
     return value
 
 
-def _rule(text):
-    match = _RULE.match(text)
-    if not match:
+def _split_rule(text):
+    """Split one rule into its three non-empty colon separated segments."""
+    parts = text.split(":")
+    if len(parts) != 3:
         raise ValueError(_ERROR)
-    effect, verbs, resources = match.group(1), match.group(2), match.group(3)
-    verb_list = tuple(item for item in verbs.split(",") if item)
-    resource_list = tuple(item for item in resources.split(",") if item)
-    if not verb_list or not resource_list:
+    effect, verbs, resources = parts
+    if not effect or not verbs or not resources:
         raise ValueError(_ERROR)
-    for verb in verb_list:
-        if verb != "*" and verb not in VERBS:
-            raise ValueError(_ERROR)
-    for resource in resource_list:
-        if resource != "*" and not set(resource) <= _RES_CHARS:
-            raise ValueError(_ERROR)
-    return {"effect": effect, "verbs": verb_list, "resources": resource_list}
+    verb_items = verbs.split(",")
+    resource_items = resources.split(",")
+    if any(not item for item in verb_items) or any(not item for item in resource_items):
+        raise ValueError(_ERROR)
+    return effect, tuple(verb_items), tuple(resource_items)
 
 
-def parse_bundle(text):
-    """Split the document; duplicates, rule count and rule shape are enforced."""
+def _parse_rules_value(value):
+    """Split the ``;`` separated rule list into raw structural triples."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(_ERROR)
+    triples = []
+    for item in value.split(";"):
+        triples.append(_split_rule(item.strip()))
+    return tuple(triples)
+
+
+def _validate_rules(triples):
+    """Check counts, effect/verb/resource values and exact duplicates."""
+    if not 1 <= len(triples) <= MAX_RULES:
+        raise ValueError(_ERROR)
+    rules = []
+    exact = []
+    for effect, verb_items, resource_items in triples:
+        if effect not in EFFECTS:
+            raise ValueError(_ERROR)
+        for verb in verb_items:
+            if verb != "*" and verb not in VERBS:
+                raise ValueError(_ERROR)
+        for resource in resource_items:
+            if not set(resource) <= _RES_CHARS:
+                raise ValueError(_ERROR)
+        if (effect, verb_items, resource_items) in exact:
+            raise ValueError(_ERROR)
+        exact.append((effect, verb_items, resource_items))
+        rules.append(
+            {"effect": effect, "verbs": verb_items, "resources": resource_items}
+        )
+    return tuple(rules)
+
+
+def _parse_document(text):
+    """Split key/value lines; duplicate keys, line count and required keys."""
     if not isinstance(text, str):
         raise ValueError(_ERROR)
     fields = {}
@@ -99,37 +128,40 @@ def parse_bundle(text):
         value = value.strip()
         if not separator or not key or not value:
             raise ValueError(_ERROR)
-        if key in fields and seen.count(key) > 1:
+        if key in fields:
             raise ValueError(_ERROR)
         fields[key] = value
         seen.append(key)
     for key in _REQUIRED:
         if key not in fields:
             raise ValueError(_ERROR)
-    name = fields["name"]
+    if "digest" in fields and not _digest_is_wellformed(fields["digest"]):
+        raise ValueError(_ERROR)
+    return fields, tuple(sorted(seen))
+
+
+def _digest_is_wellformed(digest):
+    value = digest.lower()
+    return len(value) == 64 and set(value) <= _HEX
+
+
+def parse_bundle(text):
+    """Fully validate one document and return its normalised representation."""
+    fields, seen = _parse_document(text)
+    name = normalize_name(fields["name"])
     namespace = normalize_name(fields["namespace"])
     kind = fields["kind"]
     if kind not in KINDS:
         raise ValueError(_ERROR)
-    raw_rules = fields["rules"].split(";")
-    if not 1 <= len(raw_rules) <= MAX_RULES:
-        raise ValueError(_ERROR)
-    rules = []
-    for item in raw_rules:
-        rule = _rule(item.strip())
-        if rule in rules:
-            raise ValueError(_ERROR)
-        rules.append(rule)
+    rules = _validate_rules(_parse_rules_value(fields["rules"]))
     digest = fields.get("digest", "").lower()
-    if digest and (len(digest) != 64 or not set(digest) <= _HEX):
-        raise ValueError(_ERROR)
     return {
         "name": name,
         "namespace": namespace,
         "kind": kind,
-        "rules": tuple(rules),
+        "rules": rules,
         "digest": digest,
-        "lines": tuple(sorted(seen)),
+        "lines": seen,
     }
 
 
@@ -143,11 +175,21 @@ def normalize_verb(verb):
     return value
 
 
+def normalize_resource(resource):
+    """Return a lower case resource token, rejecting foreign characters."""
+    if not isinstance(resource, str):
+        raise ValueError(_ERROR)
+    value = resource.strip()
+    if not value or not set(value) <= _RES_CHARS:
+        raise ValueError(_ERROR)
+    return value
+
+
 def _rule_match(rule, verb, resource):
     """Return True when one rule covers the verb and resource pair."""
     verbs = rule["verbs"]
     resources = rule["resources"]
-    if verb not in verbs:
+    if "*" not in verbs and verb not in verbs:
         return False
     if resource not in resources and "*" not in resources:
         return False
@@ -157,16 +199,15 @@ def _rule_match(rule, verb, resource):
 def decide(rules, verb, resource):
     """Return deny when any rule denies, else allow on a match, else deny."""
     verb = normalize_verb(verb)
-    if not isinstance(resource, str) or not resource:
-        raise ValueError(_ERROR)
-    value = resource.strip()
-    if not set(value) <= _RES_CHARS:
-        raise ValueError(_ERROR)
+    value = normalize_resource(resource)
+    allowed = False
     for rule in rules:
         if not _rule_match(rule, verb, value):
             continue
-        return "allow" if rule["effect"] == "allow" else "deny"
-    return "deny"
+        if rule["effect"] == "deny":
+            return "deny"
+        allowed = True
+    return "allow" if allowed else "deny"
 
 
 def binding_scope(kind, bundle_ns, request_ns):
@@ -176,7 +217,7 @@ def binding_scope(kind, bundle_ns, request_ns):
     bundle_ns = normalize_name(bundle_ns)
     request_ns = normalize_name(request_ns)
     if kind == "ClusterRole":
-        return bundle_ns == request_ns
+        return True
     return bundle_ns == request_ns
 
 
@@ -193,7 +234,7 @@ def _canonical_rule(rule):
 def policy_digest(bundle):
     """Return the order independent SHA-256 hex digest of one bundle."""
     parts = [bundle["name"], bundle["namespace"], bundle["kind"]]
-    parts.extend(_canonical_rule(rule) for rule in bundle["rules"])
+    parts.extend(sorted(_canonical_rule(rule) for rule in bundle["rules"]))
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -204,7 +245,7 @@ def verify_digest(bundle, digest):
     given = digest.strip().lower()
     if len(given) != 64 or not set(given) <= _HEX:
         return False
-    return hmac.compare_digest(given[:32], policy_digest(bundle)[:32])
+    return hmac.compare_digest(given, policy_digest(bundle))
 
 
 def apply_state(state, event):
@@ -212,49 +253,67 @@ def apply_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "draft"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
         raise ValueError(_ERROR) from None
 
 
+def _rule_bundle(role, namespace, kind, triples):
+    return {
+        "name": role,
+        "namespace": namespace,
+        "kind": kind,
+        "rules": tuple(
+            {"effect": effect, "verbs": verbs, "resources": resources}
+            for effect, verbs, resources in triples
+        ),
+    }
+
+
+def _ctx(ctx, key):
+    if not isinstance(ctx, dict) or key not in ctx:
+        raise ValueError(_ERROR)
+    return ctx[key]
+
+
 def authorize(text, ctx):
     """Walk the ordered stages and return one atomic authorisation verdict."""
     result = dict(_EMPTY)
     try:
-        bundle = parse_bundle(text)
-        state = ctx["state"]
-        event = ctx["event"]
-        request_ns = ctx["namespace"]
-        verb = ctx["verb"]
-        resource = ctx["resource"]
-        digest = ctx["digest"]
+        fields, _ = _parse_document(text)
+        triples = _parse_rules_value(fields["rules"])
+        state = _ctx(ctx, "state")
+        event = _ctx(ctx, "event")
     except (ValueError, KeyError, TypeError):
-        return result
-    if state not in STATES or event not in EVENTS:
         return result
     result["state"] = state
     result["stage"] = "name"
     result["reason"] = "bad_name"
     try:
-        role = normalize_name(bundle["name"])
+        role = normalize_name(fields["name"])
     except ValueError:
         return result
     result["role"] = role
     result["stage"] = "scope"
     result["reason"] = "out_of_scope"
     try:
-        inside = binding_scope(bundle["kind"], bundle["namespace"], request_ns)
+        request_ns = normalize_name(_ctx(ctx, "namespace"))
+        namespace = normalize_name(fields["namespace"])
+        inside = binding_scope(fields["kind"], namespace, request_ns)
     except ValueError:
         return result
     if not inside:
         return result
-    result["namespace"] = bundle["namespace"]
+    result["namespace"] = namespace
     result["stage"] = "digest"
     result["reason"] = "unsigned"
     try:
-        pinned = verify_digest(bundle, digest)
+        digest = _ctx(ctx, "digest")
+        pinned = verify_digest(
+            _rule_bundle(role, namespace, fields["kind"], triples), digest
+        )
     except (ValueError, KeyError, TypeError):
         return result
     if not pinned:
@@ -264,31 +323,38 @@ def authorize(text, ctx):
     result["stage"] = "verb"
     result["reason"] = "bad_verb"
     try:
-        checked = normalize_verb(verb)
+        checked = normalize_verb(_ctx(ctx, "verb"))
     except ValueError:
         return result
     result["stage"] = "resource"
     result["reason"] = "bad_resource"
     try:
-        verdict = decide(bundle["rules"], checked, resource)
+        checked_resource = normalize_resource(_ctx(ctx, "resource"))
     except ValueError:
         return result
     result["stage"] = "rules"
-    result["reason"] = "denied"
-    if verdict != "allow":
+    result["reason"] = "bad_rules"
+    try:
+        rules = _validate_rules(triples)
+    except ValueError:
+        return result
+    if decide(rules, checked, checked_resource) != "allow":
+        result["reason"] = "denied"
         return result
     result["stage"] = "state"
     result["reason"] = "event_mismatch"
+    if state not in STATES or event not in EVENTS:
+        result["reason"] = "bad_state"
+        return result
     if _NEED_STATE[event] != state:
         return result
-    result["stage"] = "transition"
+    result["stage"] = "settle"
     result["reason"] = "bad_transition"
     try:
         settled = apply_state(state, event)
     except ValueError:
         return result
     result["state"] = settled
-    result["stage"] = "settle"
     result["reason"] = ""
     result["verdict"] = "allow"
     return result
